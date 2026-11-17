@@ -2035,41 +2035,65 @@ plot_compare_profiles_diff <- function (profile1, profile2, profile_names = NULL
 
 plot_compare_profiles_diff_strand <- function (profile1, profile2, profile_names = NULL, profile_ymax = NULL, diff_ylim = NULL, colors = NULL, condensed = FALSE) 
 {
-  
-  ## check format: MutationType Strand Type  SubType value
-  ## profile 1 and profile 2 will be the dataframe with two columns: MutationType and value
-  
-  ## make sure the order profile 1 and profile 2 are the same order
-  profile1 <- profile1 %>% arrange(MutationType)
-  profile2 <- profile2 %>% arrange(MutationType)
-  
-  profile1[,5] <- profile1[,5]/sum(profile1[,5])  
-  profile2[,5] <- profile2[,5]/sum(profile2[,5]) 
-  diff = profile1[[5]] - profile2[[5]]
+  # Formatted profiles contain four identifiers and one numeric measurement.
+  id_cols <- c("MutationType", "Strand", "Type", "SubType")
+  key_cols <- c("MutationType", "Strand")
+  profiles <- list(profile1, profile2)
+  value_cols <- lapply(profiles, function(x) setdiff(names(x), id_cols))
+  for (i in seq_along(profiles)) {
+    x <- profiles[[i]]
+    if (!all(id_cols %in% names(x)) || length(value_cols[[i]]) != 1L) {
+      stop("Each stranded profile must contain MutationType, Strand, Type, SubType and one numeric value column")
+    }
+    values <- x[[value_cols[[i]]]]
+    if (!is.numeric(values) || any(!is.finite(values)) || any(values < 0) || sum(values) <= 0) {
+      stop("Each profile must contain finite non-negative values with a positive total")
+    }
+    if (anyNA(x[key_cols]) || anyDuplicated(x[key_cols])) {
+      stop("MutationType and Strand must uniquely identify each profile row")
+    }
+  }
+  if (nrow(anti_join(profile1, profile2, by = key_cols)) > 0L ||
+      nrow(anti_join(profile2, profile1, by = key_cols)) > 0L) {
+    stop("Both profiles must contain the same mutation types and strands")
+  }
+  if (is.null(profile_names)) {
+    profile_names <- if (identical(value_cols[[1]], value_cols[[2]])) c("Profile1", "Profile2") else
+      c(value_cols[[1]], value_cols[[2]])
+  }
+  if (length(profile_names) != 2L || anyNA(profile_names) || any(!nzchar(profile_names)) ||
+      anyDuplicated(c(profile_names, "Difference"))) {
+    stop("profile_names must contain two distinct non-empty labels other than Difference")
+  }
+
+  profile1$.profile1 <- profile1[[value_cols[[1]]]] / sum(profile1[[value_cols[[1]]]])
+  profile2$.profile2 <- profile2[[value_cols[[2]]]] / sum(profile2[[value_cols[[2]]]])
+  paired <- profile1 %>%
+    select(all_of(id_cols), .profile1) %>%
+    left_join(profile2 %>% select(all_of(key_cols), .profile2), by = key_cols) %>%
+    arrange(MutationType, Strand)
+  diff = paired$.profile1 - paired$.profile2
   RSS = sum(diff^2)
   RSS = format(RSS, scientific = TRUE, digits = 3)
-  cosine_sim = cos_sim(profile1[[5]], profile2[[5]])
+  cosine_sim = cos_sim(paired$.profile1, paired$.profile2)
   cosine_sim = round(cosine_sim, 3)
-  if(colnames(profile1)[4] == colnames(profile2)[4]){
-    colnames(profile1)[4] <-  "Profile1"
-    colnames(profile2)[4] <-  "Profile2"
-  }
-  
-  df <-  profile1 %>% left_join(profile2) %>% mutate(Difference=diff)
-  if(is.null(profile_names)){
-    profile_names <- colnames(df)[5:6]
-  }
-  colnames(df)[5:6] <- profile_names
-  df <- df %>% pivot_longer(cols = -c(1,2,3,4)) %>% mutate(name=factor(name,levels = c(profile_names,"Difference")))
+  df <- paired %>%
+    mutate(Difference = diff) %>%
+    pivot_longer(cols = all_of(c(".profile1", ".profile2", "Difference"))) %>%
+    mutate(name = factor(name, levels = c(".profile1", ".profile2", "Difference"),
+                         labels = c(profile_names, "Difference")))
   
   if(is.null(profile_ymax)){
-    profile_ymax <- max(c(profile1[[5]],profile2[[5]]))*1.1
+    profile_ymax <- max(c(paired$.profile1, paired$.profile2))*1.1
   }
   
   if(is.null(diff_ylim)){
     diff_ylim <- range(diff)*1.1
   }
-  dftmp = tibble(Type = rep(levels(as.factor(profile1$Type))[1], 4), SubType = rep(levels(as.factor(profile1$SubType))[1], 4), name = c(profile_names, "Difference", "Difference"), value = c(profile_ymax, profile_ymax, diff_ylim[1], diff_ylim[2])) %>% mutate(Strand="T")%>% mutate(name=factor(name,levels = c(profile_names,"Difference")))
+  dftmp = tibble(Type = rep(paired$Type[1], 4), SubType = rep(paired$SubType[1], 4),
+    Strand = rep(paired$Strand[1], 4), name = c(profile_names, "Difference", "Difference"),
+    value = c(profile_ymax, profile_ymax, diff_ylim[1], diff_ylim[2])) %>%
+    mutate(name = factor(name, levels = c(profile_names, "Difference")))
   
   if (condensed) {
     plot = ggplot(data = df, aes(x = SubType, y = value,fill=Strand,group=Strand, width = 1)) + 
@@ -2169,14 +2193,32 @@ PositionStackAndNudge <- ggproto("PositionStackAndNudge", PositionStack,
 
 plot_compare_profiles_diff2 <- function (profile, profile_names = NULL, profile_ymax = NULL,  colors = NULL, condensed = FALSE,output_plot = NULL,plot_width=NULL, plot_height=NULL, xlab="") 
 {
-  ## profile 1 and profile 2 will be the dataframe with two columns: MutationType and value
+  # A MutationType column followed by one or more numeric profile columns.
   
   COLORS6 = c("#03BCEE", "#010101", "#E32926", "#CAC9C9", "#A1CE63", "#EBC6C4")
   COLORS10 = c("#03BCEE", "#0366CB", "#A1CE63", "#016601", "#FE9898", "#E32926", "#FEB166", "#FE8001", "#CB98FE", "#4C0198")
   COLORS16=c("#FCBD6F", "#FE8002", "#AFDC8A", "#36A02E", "#FCC9B4", "#FB896A", "#F04432", "#BB191A", "#CFE0F1", "#93C3DE", "#4A97C8", "#1764AA", "#E1E1EE", "#B5B5D7", "#8582BC", "#62409A")
   
   typelength = dim(profile)[1]
+  if (!typelength %in% c(78L, 83L, 96L, 192L) || !"MutationType" %in% names(profile)) {
+    stop("Profiles must contain MutationType and have 78, 83, 96 or 192 mutation channels")
+  }
+  id_cols <- c("MutationType", "Type", "SubType", "Strand")
+  value_cols <- setdiff(names(profile), id_cols)
+  if (!length(value_cols)) stop("At least one numeric profile column is required")
+  for (column in value_cols) {
+    values <- profile[[column]]
+    if (!is.numeric(values) || any(!is.finite(values)) || any(values < 0) || sum(values) <= 0) {
+      stop("Each profile must contain finite non-negative values with a positive total")
+    }
+  }
+  if (is.null(profile_names)) profile_names <- value_cols
+  if (length(profile_names) != length(value_cols) || anyNA(profile_names) ||
+      any(!nzchar(profile_names)) || anyDuplicated(profile_names)) {
+    stop("profile_names must provide a distinct non-empty label for each profile column")
+  }
   if (is.null(colors)) {
+    if(typelength == 192){colors = COLORS6;}
     if(typelength == 96){colors = COLORS6; }
     if(typelength == 78){colors = COLORS10;}
     if(typelength == 83){colors = COLORS16;}
@@ -2186,17 +2228,26 @@ plot_compare_profiles_diff2 <- function (profile, profile_names = NULL, profile_
   if(typelength == 83) {indel_short = TRUE}
   profile <- profile_format_df(profile,factortype = TRUE,indel_short = indel_short) 
   
-  names(colors) <- levels(profile$Type)
-  
-  #print(colors)
-  
-  profile[,4] <- profile[,4]/sum(profile[,4])  
-  df <-  profile
-  if(is.null(profile_names)){
-    profile_names <- colnames(df)[4:5]
+  type_levels <- levels(profile$Type)
+  if (is.null(names(colors))) {
+    if (length(colors) < length(type_levels)) stop("A color is required for each mutation type")
+    colors <- setNames(colors[seq_along(type_levels)], type_levels)
+  } else {
+    if (!all(type_levels %in% names(colors))) stop("Named colors must cover every mutation type")
+    colors <- colors[type_levels]
   }
-  colnames(df)[4:5] <- profile_names
-  df <- df %>% pivot_longer(cols = -c(1,2,3)) %>% mutate(name=factor(name)) %>% mutate(Type=factor(Type,levels = names(colors)))
+
+  # Normalize each measurement across all its channels, retaining strand IDs.
+  profile[value_cols] <- lapply(profile[value_cols], function(x) x / sum(x))
+  df <- profile %>%
+    pivot_longer(cols = all_of(value_cols)) %>%
+    mutate(name = factor(name, levels = value_cols, labels = profile_names))
+  stranded <- "Strand" %in% names(df)
+  fill_aes <- if (stranded) aes(fill = Strand, group = Strand) else aes(fill = Type)
+  fill_scale <- if (stranded) scale_fill_manual(values = c(T = "#1F77B4FF", U = "#D62728FF"),
+    labels = c(T = "Transcribed Strand", U = "Untranscribed Strand"), name = NULL) else
+    scale_fill_manual(values = colors)
+  bar_position <- if (stranded) position_dodge2(preserve = "single") else "identity"
   
   if(is.null(profile_ymax)){
     profile_ymax <- max(df$value)*1.1
@@ -2207,13 +2258,13 @@ plot_compare_profiles_diff2 <- function (profile, profile_names = NULL, profile_
   
   
   if (condensed) {
-    plot = ggplot(data = df, aes(x = SubType, y = value,  fill = Type, width = 1)) + 
-      geom_bar(stat = "identity", position = "identity", colour = "black", size = 0.2) + 
+    plot = ggplot(data = df, aes(x = SubType, y = value, width = 1)) + fill_aes +
+      geom_bar(stat = "identity", position = bar_position, colour = "black", size = 0.2) + 
       #geom_point(data = dftmp, aes(x = SubType, y = value), alpha = 0,size=0) + 
-      scale_fill_manual(values = colors) + 
+      fill_scale +
       facet_grid(name ~ Type, scales = "free",space = "free_x") +
       ylab("Relative contribution") +
-      guides(fill = FALSE) + 
+      guides(fill = if (stranded) "legend" else "none") +
       labs(x=xlab)+
       scale_y_continuous(labels = scales::number_format(accuracy = 0.01))+
       #scale_y_continuous(expand = c(0,0))+
@@ -2223,13 +2274,13 @@ plot_compare_profiles_diff2 <- function (profile, profile_names = NULL, profile_
     #panel_border(color = gray(0.5),size = 0.3)
   }
   else {
-    plot = ggplot(data = df, aes(x = SubType, y = value,  fill = Type, width = 0.7)) + 
-      geom_bar(stat = "identity", position = "identity", colour = "black", size = 0) + 
+    plot = ggplot(data = df, aes(x = SubType, y = value, width = 0.7)) + fill_aes +
+      geom_bar(stat = "identity", position = bar_position, colour = "black", size = 0) + 
       #geom_point(data = dftmp, aes(x = SubType, y = value), alpha = 0,size=0) + 
-      scale_fill_manual(values = colors) + 
+      fill_scale +
       facet_grid(name ~ Type, scales = "free",space = "free_x") +
       ylab("Relative contribution") +
-      guides(fill = FALSE) + 
+      guides(fill = if (stranded) "legend" else "none") +
       labs(x=xlab)+
       scale_y_continuous(labels = scales::number_format(accuracy = 0.01))+
       #scale_y_continuous(expand = c(0,0))+
