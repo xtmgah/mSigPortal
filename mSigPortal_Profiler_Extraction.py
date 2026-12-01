@@ -2111,7 +2111,7 @@ def Run_SigProfilerClusters(Input_Path, Output_Dir, Project_ID, Genome_Building)
 	for sample in sample_ID_arr:
 		
 		# sample names come from the uploaded VCF and become output file names
-		if not sample or "/" in sample or sample.startswith("-"):
+		if not sample or "/" in sample:
 			print("Warning: skipping invalid sample name %r" % sample)
 			continue
 		subprocess.run(["bcftools", "view", "-c1", "-s", sample, "-o", "%s/%s.vcf" % (Run_SigProfilerClusters_Output, sample), Input_Path])
