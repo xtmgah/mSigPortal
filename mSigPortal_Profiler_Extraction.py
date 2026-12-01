@@ -1,9 +1,11 @@
 #!/usr/bin/python
 #encoding=utf8
-import re,os,argparse,sys,time
+import re,os,argparse,sys,time,shutil,glob,tarfile,subprocess
+# aliased: Parser() returns a local named `gzip`
+import gzip as gzip_lib
 from SigProfilerMatrixGenerator.scripts import SigProfilerMatrixGeneratorFunc as matGen
 import sigProfilerPlotting as sigPlt
-from zipfile import ZipFile
+from zipfile import ZipFile, BadZipFile, ZIP_DEFLATED
 import pandas as pd
 
 '''
@@ -113,14 +115,14 @@ def If_Compressed():
 	Input_Dir_tmp = "%s/tmp" % (Input_Dir)
 	
 	if os.path.exists(Input_Dir_tmp):
-		os.system("rm -rf %s" % Input_Dir_tmp)
+		Delete_Dir(Input_Dir_tmp)
 	GenerateDir(Input_Dir_tmp)
 
 
 	if re.search(r'zip$',Input_Path):
 		String = "unzip %s -d %s" % (Input_Path,Input_Dir_tmp) 
 		print(String)
-		os.system(String)
+		Extract_Zip(Input_Path, Input_Dir_tmp)
 		name = Input_Path.split("/")[-1].split(".zip")[0]
 		Input_Path_New_Name = "%s/%s" % (Input_Dir_tmp,name)
 		print(Input_Path_New_Name)
@@ -129,7 +131,7 @@ def If_Compressed():
 	if re.search(r'tar$',Input_Path):
 		String = "tar -zxvf %s -C %s" % (Input_Path,Input_Dir_tmp) 
 		print(String)
-		os.system(String)
+		Extract_Tar(Input_Path, Input_Dir_tmp)
 		name = Input_Path.split("/")[-1].split(".tar")[0]
 		Input_Path_New_Name = "%s/%s" % (Input_Dir_tmp,name)
 		print(Input_Path_New_Name)
@@ -139,14 +141,14 @@ def If_Compressed():
 			name = Input_Path.split("/")[-1].split(".gz")[0]
 			String = "gunzip -c %s > %s/%s" % (Input_Path,Input_Dir_tmp,name) 
 			print(String)
-			os.system(String)
+			Gunzip_File(Input_Path, "%s/%s" % (Input_Dir_tmp,name))
 
 			Input_Path_New_Name = "%s/%s" % (Input_Dir_tmp,name)
 			print(Input_Path_New_Name)
 		else:
 			String = "tar -zxvf %s -C %s" % (Input_Path,Input_Dir_tmp) 
 			print(String)
-			os.system(String)
+			Extract_Tar(Input_Path, Input_Dir_tmp)
 			name = Input_Path.split("/")[-1].split(".tar")[0]
 			Input_Path_New_Name = "%s/%s" % (Input_Dir_tmp,name)
 			print(Input_Path_New_Name)
@@ -164,7 +166,7 @@ def Parse_Options():
 
 	### 000 if Output_Dir exists, delete it! #######
 	if os.path.exists(Output_Dir):
-		os.system("rm -rf %s" % Output_Dir)
+		Delete_Dir(Output_Dir)
 	GenerateDir(Output_Dir) 
 	
 	
@@ -359,19 +361,105 @@ def Parse_Options():
 ####### 01-4 GenerateDir
 def GenerateDir(Dir):
 	if not os.path.exists(Dir):
-		os.system("mkdir %s" % Dir)
+		os.makedirs(Dir)
 
 
 ####### 01-5 Delete_File
 def Delete_File(File_Path):
-	if os.path.exists(File_Path):
-		os.system("rm %s" % (File_Path))
+	if os.path.isfile(File_Path) or os.path.islink(File_Path):
+		os.remove(File_Path)
 
 
 ####### 01-6 Delete_Dir
 def Delete_Dir(Dir_Path):
-	if os.path.exists(Dir_Path):
-		os.system("rm -rf %s" % (Dir_Path))
+	if os.path.isdir(Dir_Path) and not os.path.islink(Dir_Path):
+		shutil.rmtree(Dir_Path, ignore_errors=True)
+	elif os.path.lexists(Dir_Path):
+		os.remove(Dir_Path)
+
+
+####### 01-6-0 File helpers (no shell)
+def Copy_File(Source, Dest):
+	try:
+		shutil.copy(Source, Dest)
+	except OSError as e:
+		print("Warning: could not copy %s to %s: %s" % (Source, Dest, e))
+
+
+# Same as `mv`: moves into Dest when it is a directory and refuses a non-empty target directory
+def Move_Path(Source, Dest):
+	if not os.path.lexists(Source):
+		return
+	if os.path.isdir(Dest):
+		Dest = os.path.join(Dest, os.path.basename(os.path.normpath(Source)))
+	try:
+		if os.path.isdir(Dest) and not os.path.islink(Dest):
+			if os.listdir(Dest):
+				print("Warning: cannot move %s to %s: directory not empty" % (Source, Dest))
+				return
+			os.rmdir(Dest)
+		shutil.move(Source, Dest)
+	except OSError as e:
+		print("Warning: could not move %s to %s: %s" % (Source, Dest, e))
+
+
+# Same output as `zip -jr`: every file under Source, stored by bare filename
+def Zip_Files(Source, Zip_File_Path):
+	if os.path.isfile(Source):
+		Files = [Source]
+	else:
+		Files = []
+		for Root, Dirs, Names in os.walk(Source):
+			Dirs.sort()
+			Files.extend(os.path.join(Root, Name) for Name in sorted(Names))
+		Files = [File for File in Files if os.path.isfile(File)]
+	if not Files:
+		return
+	Seen = set()
+	try:
+		with ZipFile(Zip_File_Path, 'w', ZIP_DEFLATED) as Archive:
+			for File in Files:
+				Name = os.path.basename(File)
+				if Name not in Seen:
+					Seen.add(Name)
+					Archive.write(File, Name)
+	except OSError as e:
+		print("Warning: could not create %s: %s" % (Zip_File_Path, e))
+
+
+def Gzip_File(File_Path):
+	try:
+		with open(File_Path, 'rb') as Source, gzip_lib.open(File_Path + ".gz", 'wb') as Dest:
+			shutil.copyfileobj(Source, Dest)
+		shutil.copystat(File_Path, File_Path + ".gz")
+		os.remove(File_Path)
+	except OSError as e:
+		print("Warning: could not compress %s: %s" % (File_Path, e))
+
+
+def Gunzip_File(Gz_Path, Out_Path):
+	try:
+		with gzip_lib.open(Gz_Path, 'rb') as Source, open(Out_Path, 'wb') as Dest:
+			shutil.copyfileobj(Source, Dest)
+	except OSError as e:
+		print("Warning: could not decompress %s: %s" % (Gz_Path, e))
+
+
+def Extract_Zip(Zip_Path, Dest_Dir):
+	try:
+		with ZipFile(Zip_Path) as Archive:
+			Archive.extractall(Dest_Dir)
+	except (OSError, BadZipFile) as e:
+		print("Warning: could not extract %s: %s" % (Zip_Path, e))
+
+
+def Extract_Tar(Tar_Path, Dest_Dir):
+	try:
+		# compression is auto-detected; the data filter rejects members that escape Dest_Dir
+		with tarfile.open(Tar_Path) as Archive:
+			Archive.extractall(Dest_Dir, filter="data")
+	except (OSError, tarfile.TarError) as e:
+		print("Warning: could not extract %s: %s" % (Tar_Path, e))
 
 
 ####### 01-6-1 Normalize_Delimited_Header
@@ -1549,11 +1637,8 @@ def Convert_Collapse(Output_Dir,Collapse,Project_ID):
 		mSigPortal_Format_SNV_File.close()
 		mSigPortal_Format_SNV_Collapse_File.close()
 
-		####### 01-6-0 RM mSigPortal_Format_SNV_Path
-		cmd_1 = "rm %s" % (mSigPortal_Format_SNV_Path)
-		cmd_3 = "cp %s %s" % (mSigPortal_Format_SNV_Collapse_Path, mSigPortal_Format_SNV_Path)
-		os.system(cmd_1)
-		os.system(cmd_3)
+		####### 01-6-0 Replace mSigPortal_Format_SNV_Path with the collapsed file
+		Copy_File(mSigPortal_Format_SNV_Collapse_Path, mSigPortal_Format_SNV_Path)
 
 
 
@@ -1604,12 +1689,8 @@ def Convert_Collapse(Output_Dir,Collapse,Project_ID):
 		mSigPortal_Format_INDEL_Collapse_File.close()
 		mSigPortal_Format_INDEL_File.close()
 
-		####### 01-6-0 RM  mSigPortal_Format_INDEL_Path
-		cmd_2 = "rm %s" % (mSigPortal_Format_INDEL_Path)
-		cmd_4 = "cp %s %s" % (mSigPortal_Format_INDEL_Collapse_Path, mSigPortal_Format_INDEL_Path)
-
-		os.system(cmd_2)
-		os.system(cmd_4)
+		####### 01-6-0 Replace mSigPortal_Format_INDEL_Path with the collapsed file
+		Copy_File(mSigPortal_Format_INDEL_Collapse_Path, mSigPortal_Format_INDEL_Path)
 
 
 ####### 01-16 gzip_Output(Output_Dir)
@@ -1623,8 +1704,7 @@ def gzip_Output(Output_Dir):
 		for i in Input_Path_arr:
 			if re.search(r'%s$' % i,OutputFile):
 				Output_Path = "%s/%s" % (Output_Dir,OutputFile)
-				cmd_String = "gzip %s" % (Output_Path)
-				os.system(cmd_String)
+				Gzip_File(Output_Path)
 
 
 ####### 01-17 sigProfilerPlotting
@@ -1647,7 +1727,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 		if n_SNV == 0:
 			Note = "\nThere is 0 line in input file: %s, will delete it!\n" % mSigPortal_Format_SNV_Path
 			print(Note)
-			os.system("rm %s" % mSigPortal_Format_SNV_Path)
+			Delete_File(mSigPortal_Format_SNV_Path)
 
 
 		mSigPortal_Format_INDEL_Path = "%s/%s_mSigPortal_INDEL.txt" % (Output_Dir,Project_ID)
@@ -1663,7 +1743,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 		if n_INDEL == 0:
 			Note = "\nThere is 0 line in input file: %s, will delete it!\n" % mSigPortal_Format_INDEL_Path
 			print(Note)
-			os.system("rm %s" % mSigPortal_Format_INDEL_Path)
+			Delete_File(mSigPortal_Format_INDEL_Path)
 
 
 
@@ -1704,7 +1784,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 		#print(SVG_Ouput_Dir)
 		SVG_New_Output_Dir = "%s/output/svg" % (Output_Dir)
 		if os.path.exists(SVG_New_Output_Dir):
-			os.system("mv %s %s" % (SVG_Ouput_Dir, SVG_New_Output_Dir))
+			Move_Path(SVG_Ouput_Dir, SVG_New_Output_Dir)
 
 		####### Generate Download File and Matrix_List_File #######
 		Matrix_List_Path = "%s/matrix_files_list.txt" % (Output_Dir)
@@ -1723,7 +1803,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 		Matrix_List_File.write(Header)
 
 		if os.path.exists(DBS_Path):
-			os.system("zip -jr %s.zip %s" % (DBS_Path,DBS_Path))
+			Zip_Files(DBS_Path, "%s.zip" % DBS_Path)
 
 			Catalog = "DBS"
 			for ii in os.listdir(DBS_Path):
@@ -1736,7 +1816,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 
 		if os.path.exists(ID_Path):
 			#os.system("tar -zcvf %s.tar.gz %s" % (ID_Path,ID_Path))
-			os.system("zip -jr %s.zip %s" % (ID_Path,ID_Path))
+			Zip_Files(ID_Path, "%s.zip" % ID_Path)
 
 			Catalog = "ID"
 			for ii in os.listdir(ID_Path):
@@ -1749,11 +1829,11 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 
 		if os.path.exists(PDF_Path):
 			#os.system("tar -zcvf %s.tar.gz %s" % (PDF_Path,PDF_Path))
-			os.system("zip -jr %s.zip %s" % (PDF_Path,PDF_Path))
+			Zip_Files(PDF_Path, "%s.zip" % PDF_Path)
 
 
 		if os.path.exists(SBS_Path):
-			os.system("zip -jr %s.zip %s" % (SBS_Path,SBS_Path))
+			Zip_Files(SBS_Path, "%s.zip" % SBS_Path)
 
 			Catalog = "SBS"
 			for ii in os.listdir(SBS_Path):
@@ -1767,8 +1847,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 			#os.system("tar -zcvf %s.tar.gz %s" % (Matrix_Path,Matrix_Path))
 			for iii in os.listdir(Matrix_Path):
 				Sub_iii = "%s/%s" % (Matrix_Path,iii)
-				zip_Cmd = "zip -jr %s/%s_txt.zip %s" % (Matrix_ZiP_Path,iii,Sub_iii)
-				os.system(zip_Cmd)
+				Zip_Files(Sub_iii, "%s/%s_txt.zip" % (Matrix_ZiP_Path,iii))
 
 		Matrix_List_File.close()
 
@@ -1832,29 +1911,22 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 					if Type in SBS_Arr:
 						sigPlt.plotSBS(matrix_path, Final_output_Dir, Project_ID, Final_Type, percentage=True)
 						FF_temp_Dir = "%s/SBS" % FF_Dir
-						FF_temp_cmd_1 = "mkdir %s" % FF_temp_Dir
-						FF_temp_cmd_2 = "cp %s %s/%s.SBS%s.all" % (matrix_path, FF_temp_Dir, Project_ID, Final_Type)
-
-						os.system(FF_temp_cmd_1)
-						os.system(FF_temp_cmd_2)
+						GenerateDir(FF_temp_Dir)
+						Copy_File(matrix_path, "%s/%s.SBS%s.all" % (FF_temp_Dir, Project_ID, Final_Type))
 
 						Path = "%s/%s.SBS%s.all" % (FF_temp_Dir, Project_ID, Final_Type)
 						Path = os.path.abspath(Path)
 						Catalog = "SBS"
 						Final_String = "%s,%s,%s\n" % (Catalog, Type, Path)
 						Matrix_List_File.write(Final_String)
-						#os.system("tar -zcvf %s.tar.gz %s" % (FF_temp_Dir, FF_temp_Dir))
-						os.system("zip -jr %s.zip %s" % (FF_temp_Dir, FF_temp_Dir))
+						Zip_Files(FF_temp_Dir, "%s.zip" % FF_temp_Dir)
 
 
 					elif Type in DBS_Arr:
 						sigPlt.plotDBS(matrix_path, Final_output_Dir, Project_ID, Final_Type, percentage=True)
 						FF_temp_Dir = "%s/DBS" % FF_Dir
-						FF_temp_cmd_1 = "mkdir %s" % FF_temp_Dir
-						FF_temp_cmd_2 = "cp %s %s/%s.DBS%s.all" % (matrix_path, FF_temp_Dir, Project_ID, Final_Type)
-
-						os.system(FF_temp_cmd_1)
-						os.system(FF_temp_cmd_2)
+						GenerateDir(FF_temp_Dir)
+						Copy_File(matrix_path, "%s/%s.DBS%s.all" % (FF_temp_Dir, Project_ID, Final_Type))
 
 						Path = "%s/%s.DBS%s.all" % (FF_temp_Dir, Project_ID, Final_Type)
 						Path = os.path.abspath(Path)
@@ -1862,19 +1934,15 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 						Final_String = "%s,%s,%s\n" % (Catalog, Type, Path)
 						Matrix_List_File.write(Final_String)
 
-						#os.system("tar -zcvf %s.tar.gz %s" % (FF_temp_Dir, FF_temp_Dir))
-						os.system("zip -jr %s.zip %s" % (FF_temp_Dir, FF_temp_Dir))
+						Zip_Files(FF_temp_Dir, "%s.zip" % FF_temp_Dir)
 
 
 					elif Type in ID_Arr:
 						sigPlt.plotID(matrix_path, Final_output_Dir, Project_ID, Final_Type, percentage=True)
 
 						FF_temp_Dir = "%s/ID" % FF_Dir
-						FF_temp_cmd_1 = "mkdir %s" % FF_temp_Dir
-						FF_temp_cmd_2 = "cp %s %s/%s.ID%s.all" % (matrix_path, FF_temp_Dir, Project_ID, Final_Type)
-
-						os.system(FF_temp_cmd_1)
-						os.system(FF_temp_cmd_2)
+						GenerateDir(FF_temp_Dir)
+						Copy_File(matrix_path, "%s/%s.ID%s.all" % (FF_temp_Dir, Project_ID, Final_Type))
 
 						Path = "%s/%s.ID%s.all" % (FF_temp_Dir, Project_ID, Final_Type)
 						Path = os.path.abspath(Path)
@@ -1882,8 +1950,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 						Final_String = "%s,%s,%s\n" % (Catalog, Type, Path)
 						Matrix_List_File.write(Final_String)
 
-						#os.system("tar -zcvf %s.tar.gz %s" % (FF_temp_Dir, FF_temp_Dir))
-						os.system("zip -jr %s.zip %s" % (FF_temp_Dir, FF_temp_Dir))
+						Zip_Files(FF_temp_Dir, "%s.zip" % FF_temp_Dir)
 
 
 					elif Type in CNV_Arr:
@@ -1892,11 +1959,8 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 						#sigPlt.plotCNV(matrix_path, output_path, project, "pdf", percentage=True, aggregate=False)
 
 						FF_temp_Dir = "%s/CNV" % FF_Dir
-						FF_temp_cmd_1 = "mkdir %s" % FF_temp_Dir
-						FF_temp_cmd_2 = "cp %s %s/%s.CNV%s.all" % (matrix_path, FF_temp_Dir, Project_ID, Final_Type)
-
-						os.system(FF_temp_cmd_1)
-						os.system(FF_temp_cmd_2)
+						GenerateDir(FF_temp_Dir)
+						Copy_File(matrix_path, "%s/%s.CNV%s.all" % (FF_temp_Dir, Project_ID, Final_Type))
 
 						Path = "%s/%s.CNV%s.all" % (FF_temp_Dir, Project_ID, Final_Type)
 						Path = os.path.abspath(Path)
@@ -1904,8 +1968,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 						Final_String = "%s,%s,%s\n" % (Catalog, Type, Path)
 						Matrix_List_File.write(Final_String)
 
-						#os.system("tar -zcvf %s.tar.gz %s" % (FF_temp_Dir, FF_temp_Dir))
-						os.system("zip -jr %s.zip %s" % (FF_temp_Dir, FF_temp_Dir))
+						Zip_Files(FF_temp_Dir, "%s.zip" % FF_temp_Dir)
 
 					elif Type in R32_Arr:
 						sigPlt.plotSV(matrix_path, Final_output_Dir, Project_ID, percentage=True, aggregate=False)
@@ -1913,11 +1976,8 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 						#sigPlt.plotCNV(matrix_path, output_path, project, "pdf", percentage=True, aggregate=False)
 
 						FF_temp_Dir = "%s/RS" % FF_Dir
-						FF_temp_cmd_1 = "mkdir %s" % FF_temp_Dir
-						FF_temp_cmd_2 = "cp %s %s/%s.RS%s.all" % (matrix_path, FF_temp_Dir, Project_ID, Final_Type)
-
-						os.system(FF_temp_cmd_1)
-						os.system(FF_temp_cmd_2)
+						GenerateDir(FF_temp_Dir)
+						Copy_File(matrix_path, "%s/%s.RS%s.all" % (FF_temp_Dir, Project_ID, Final_Type))
 
 						Path = "%s/%s.RS%s.all" % (FF_temp_Dir, Project_ID, Final_Type)
 						Path = os.path.abspath(Path)
@@ -1925,8 +1985,7 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 						Final_String = "%s,%s,%s\n" % (Catalog, Type, Path)
 						Matrix_List_File.write(Final_String)
 
-						#os.system("tar -zcvf %s.tar.gz %s" % (FF_temp_Dir, FF_temp_Dir))
-						os.system("zip -jr %s.zip %s" % (FF_temp_Dir, FF_temp_Dir))
+						Zip_Files(FF_temp_Dir, "%s.zip" % FF_temp_Dir)
 
 
 
@@ -1939,23 +1998,17 @@ def sigProfilerPlotting(Input_Format, Output_Dir, Project_ID, Genome_Building,Be
 
 					FF_Dir_pdf = "%s/plots" % (FF_Dir)
 					GenerateDir(FF_Dir_pdf)
-					FF_command_1 = "mv %s*pdf %s/" % (Final_output_Dir, FF_Dir_pdf)
-					os.system(FF_command_1)
+					for Pdf_Path in sorted(glob.glob("%s*pdf" % glob.escape(Final_output_Dir))):
+						Move_Path(Pdf_Path, FF_Dir_pdf)
 					FF_Dir_svg = "%s/svg" % (Output_Dir)
 					
 					if os.path.exists(FF_Dir_svg):
-						FF_command_2 = "mv %s/svg %s/" % (Output_Dir, FF_Dir)
-						print(FF_command_2)
-						os.system(FF_command_2)
+						Move_Path(FF_Dir_svg, FF_Dir)
 
-					cmd_pdf_zip = "zip -jr %s.zip %s" % (FF_Dir_pdf, FF_Dir_pdf)
-					print(cmd_pdf_zip)
-					os.system(cmd_pdf_zip)
+					Zip_Files(FF_Dir_pdf, "%s.zip" % FF_Dir_pdf)
 					
 					FF_Dir_svg = "%s/svg" % FF_Dir
-					cmd_svg_zip = "zip -jr %s.zip %s" % (FF_Dir_svg, FF_Dir_svg)
-					print(cmd_svg_zip)
-					os.system(cmd_svg_zip)
+					Zip_Files(FF_Dir_svg, "%s.zip" % FF_Dir_svg)
 
 
 		Matrix_List_File.close()
@@ -2047,16 +2100,21 @@ def Run_SigProfilerClusters(Input_Path, Output_Dir, Project_ID, Genome_Building)
 	GenerateDir(Run_SigProfilerClusters_Output)
 
 	### 001 First cp and split Input vcf file into Dir
-	cmd = "bcftools query -l %s" % (Input_Path)
-	result = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE)
-	m_stdout, m_stderr = result.communicate()
-	sample_ID_str = m_stdout.decode("utf8")
+	try:
+		result = subprocess.run(["bcftools", "query", "-l", Input_Path], stdout=subprocess.PIPE)
+		sample_ID_str = result.stdout.decode("utf8")
+	except OSError as e:
+		print("Warning: could not run bcftools: %s" % e)
+		sample_ID_str = ""
 	sample_ID_arr = sample_ID_str.strip().split("\n")
 	
 	for sample in sample_ID_arr:
 		
-		sub_cmd_Str = "bcftools view -c1 -s %s -o %s/%s.vcf %s" % (sample, Run_SigProfilerClusters_Output, sample, Input_Path)
-		os.system(sub_cmd_Str)
+		# sample names come from the uploaded VCF and become output file names
+		if not sample or "/" in sample or sample.startswith("-"):
+			print("Warning: skipping invalid sample name %r" % sample)
+			continue
+		subprocess.run(["bcftools", "view", "-c1", "-s", sample, "-o", "%s/%s.vcf" % (Run_SigProfilerClusters_Output, sample), Input_Path])
 	
 	#cmd_001_cp_VCF = "cp %s %s" % (Input_Path, Run_SigProfilerClusters_Output)
 	#os.system(cmd_001_cp_VCF)
@@ -2191,9 +2249,11 @@ def Run_SigProfilerClusters(Input_Path, Output_Dir, Project_ID, Genome_Building)
 	#print("\n\nHello World 1")
 
 	clustered_image_Output_Dir = "%soutput/plots" % (Run_SigProfilerClusters_Output)
-	image_CP_cmd = "cp %s/* %s" % (clustered_image_Output_Dir, SigProfilerClusters_Result)
-	print(image_CP_cmd)
-	os.system(image_CP_cmd)
+	if os.path.isdir(clustered_image_Output_Dir):
+		for Image_Name in sorted(os.listdir(clustered_image_Output_Dir)):
+			Image_Path = os.path.join(clustered_image_Output_Dir, Image_Name)
+			if not Image_Name.startswith(".") and os.path.isfile(Image_Path):
+				Copy_File(Image_Path, SigProfilerClusters_Result)
 	#print("\n\nHello World 2")
 
 
